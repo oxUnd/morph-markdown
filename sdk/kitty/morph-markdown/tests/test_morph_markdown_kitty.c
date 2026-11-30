@@ -479,9 +479,94 @@ static void test_links_show_destination_in_text_and_tables(void)
 	assert(output.len < sizeof(output.bytes));
 	output.bytes[output.len] = '\0';
 	assert(strstr(output.bytes,
-		      "site (https://example.com)\n\n") != NULL);
+		      "\033]8;;https://example.com\033\\site (https://example.com)\033]8;;\033\\\n\n") != NULL);
 	assert(strstr(output.bytes,
-		      "│ site (https://example.com) │\n") != NULL);
+		      "│ \033]8;;https://example.com\033\\site\033]8;;\033\\\033]8;;https://example.com\033\\ (https://example.com)\033]8;;\033\\ │\n") != NULL);
+	morph_md_kitty_destroy(renderer);
+}
+
+static void test_terminal_links_wrap_and_encode_targets(void)
+{
+	struct morph_md_kitty_options options;
+	struct morph_md_kitty *renderer;
+	struct capture output;
+	const char *markdown =
+		"[alpha beta gamma delta](https://example.com/a?q=1&x=2) tail\n\n"
+		"[local](</tmp/a b#c.txt>) [email](mailto:user@example.com)\n\n"
+		"[relative](./README.md)\n\n"
+		"[encoded](/tmp/a%20b.txt)\n\n"
+		"https://example.org\n\n"
+		"[**flow** `code`](https://flow.example) $x$\n\n"
+		"| file |\n|---|\n| [**bold** `code`](</tmp/a b.txt>) |\n";
+	char relative[4096];
+	char directory[2048];
+	const char *cursor;
+	unsigned int opens = 0u;
+	unsigned int closes = 0u;
+
+	memset(&options, 0, sizeof(options));
+	capture_reset(&output);
+	options.features = MORPH_MD_FEATURE_GFM;
+	options.write = capture_write;
+	options.user_data = &output;
+	options.terminal_fd = -1;
+	options.terminal_columns = 24u;
+	renderer = morph_md_kitty_create(&options);
+	assert(renderer != NULL);
+	assert(morph_md_kitty_append(renderer, markdown, strlen(markdown), 1) == 0);
+	assert(morph_md_kitty_render(renderer) == 0);
+	assert(output.len < sizeof(output.bytes));
+	output.bytes[output.len] = '\0';
+	assert(strstr(output.bytes, "\033]8;;file:///tmp/a%20b%23c.txt\033\\local") != NULL);
+	assert(strstr(output.bytes, "\033]8;;mailto:user@example.com\033\\email") != NULL);
+	assert(strstr(output.bytes, "\033]8;;file:///tmp/a%20b.txt\033\\") != NULL);
+	assert(getcwd(directory, sizeof(directory)) != NULL);
+	snprintf(relative, sizeof(relative), "\033]8;;file://%s/./README.md\033\\", directory);
+	assert(strstr(output.bytes, relative) != NULL);
+	assert(strstr(output.bytes, "\033]8;;https://example.org\033\\") != NULL);
+	assert(strstr(output.bytes, "file:///tmp/a%2520b.txt") == NULL);
+	assert(strstr(output.bytes, "\033]8;;\033\\\n\033]8;;https://example.com/a?q=1&x=2\033\\") != NULL);
+	for (cursor = output.bytes; (cursor = strstr(cursor, "\033]8;;")) != NULL; cursor += 5) {
+		if (cursor[5] == '\033')
+			closes++;
+		else {
+			const char *end = strstr(cursor + 5, "\033]8;;\033\\");
+			const char *newline = strchr(cursor, '\n');
+			assert(end != NULL && (!newline || end < newline));
+			opens++;
+		}
+	}
+	assert(opens == closes && opens > 6u);
+	morph_md_kitty_destroy(renderer);
+}
+
+static void test_links_stream_without_leaking_to_following_text(void)
+{
+	struct morph_md_kitty_options options = {0};
+	struct morph_md_kitty *renderer;
+	struct capture output;
+	const char *markdown = "[site](https://example.com)\n\nplain\n\n";
+	size_t i;
+
+	capture_reset(&output);
+	options.write = capture_write;
+	options.user_data = &output;
+	options.terminal_fd = -1;
+	options.terminal_columns = 80u;
+	options.content_padding_left_columns = 2u;
+	renderer = morph_md_kitty_create(&options);
+	assert(renderer != NULL);
+	for (i = 0u; i < strlen(markdown); i++) {
+		assert(morph_md_kitty_append(renderer, markdown + i, 1u, 0) == 0);
+		assert(morph_md_kitty_render(renderer) == 0);
+	}
+	assert(morph_md_kitty_append(renderer, NULL, 0u, 1) == 0);
+	assert(morph_md_kitty_render(renderer) == 0);
+	output.bytes[output.len] = '\0';
+	assert(substring_count(output.bytes, "\033]8;;https://example.com\033\\") == 1);
+	assert(strstr(output.bytes, "  \033]8;;https://example.com\033\\site") != NULL);
+	assert(strstr(output.bytes, "\033]8;;\033\\\n\n") != NULL);
+	assert(substring_count(output.bytes, "plain") == 1);
 	morph_md_kitty_destroy(renderer);
 }
 
@@ -1400,6 +1485,8 @@ int main(void)
 	test_inline_code_wraps_with_content_padding();
 	test_table_default_emoji_widths();
 	test_links_show_destination_in_text_and_tables();
+	test_terminal_links_wrap_and_encode_targets();
+	test_links_stream_without_leaking_to_following_text();
 	test_content_padding_and_wrapping();
 	test_initial_cursor_column_and_wrapping();
 	test_initial_cursor_column_preserves_prefix_on_refresh();

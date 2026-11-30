@@ -13,6 +13,7 @@
 #include <cmark-gfm-core-extensions.h>
 #include <mathjax.h>
 
+#include <ctype.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdarg.h>
@@ -42,6 +43,7 @@ struct table_inline_item {
 	enum table_item_kind kind;
 	unsigned int attributes;
 	char *text;
+	char *link;
 	unsigned int width;
 	unsigned int image_id;
 	int rows;
@@ -52,6 +54,7 @@ struct table_line_piece {
 	enum table_item_kind kind;
 	unsigned int attributes;
 	struct md_buf text;
+	const char *link;
 	struct table_inline_item *item;
 };
 
@@ -98,6 +101,8 @@ struct morph_md_kitty {
 	struct md_strmap image_paths;
 	mjx_ctx *math;
 	const char *inline_prefix;
+	const char *active_link;
+	int link_open;
 	unsigned int viewport_columns;
 	unsigned int viewport_rows;
 	unsigned int content_column;
@@ -270,6 +275,30 @@ static unsigned int content_right_edge(
 	return left + 1u;
 }
 
+static int renderer_link_begin(struct morph_md_kitty *renderer, const char *target)
+{
+	int rc;
+
+	renderer->active_link = target;
+	if (!renderer->line_started)
+		return MD_OK;
+	rc = renderer_control_printf(renderer, "\033]8;;%s\033\\", target);
+	if (rc == MD_OK) {
+		renderer->active_link = target;
+		renderer->link_open = 1;
+	}
+	return rc;
+}
+
+static int renderer_link_end(struct morph_md_kitty *renderer)
+{
+	int rc = renderer->link_open ?
+		renderer_control_puts(renderer, "\033]8;;\033\\") : MD_OK;
+	renderer->active_link = NULL;
+	renderer->link_open = 0;
+	return rc;
+}
+
 static int renderer_start_content_line(struct morph_md_kitty *renderer)
 {
 	unsigned int i;
@@ -285,6 +314,8 @@ static int renderer_start_content_line(struct morph_md_kitty *renderer)
 		renderer->content_column =
 			renderer->options.content_padding_left_columns;
 		renderer->line_started = 1;
+		if (renderer->active_link && !renderer->link_open)
+			rc = renderer_link_begin(renderer, renderer->active_link);
 	}
 	return rc;
 }
@@ -293,7 +324,11 @@ static int renderer_newline(struct morph_md_kitty *renderer)
 {
 	int rc;
 
-	rc = renderer_write(renderer, "\n", 1u);
+	rc = renderer->link_open ?
+		renderer_control_puts(renderer, "\033]8;;\033\\") : MD_OK;
+	renderer->link_open = 0;
+	if (rc == MD_OK)
+		rc = renderer_write(renderer, "\n", 1u);
 	if (rc == MD_OK) {
 		renderer->content_column = 0u;
 		renderer->line_started = 0;
@@ -1130,7 +1165,7 @@ static int append_image_alt(struct md_buf *alt, cmark_node *node)
 	return MD_OK;
 }
 
-static int append_image_link_target(struct md_buf *target, const char *text,
+static int append_link_target(struct md_buf *target, const char *text,
 				    int is_url)
 {
 	const unsigned char *cursor = (const unsigned char *)text;
@@ -1143,7 +1178,9 @@ static int append_image_link_target(struct md_buf *target, const char *text,
 			(byte >= '0' && byte <= '9') ||
 			strchr("-._~/", byte) != NULL;
 
-		if (unreserved || (is_url && strchr(":?#[]@!$&'()*+,;=%", byte)))
+		if (unreserved || (is_url == 1 && strchr(":?#[]@!$&'()*+,;=%", byte)) ||
+		    (is_url == 2 && byte == '%' && cursor[1] && cursor[2] &&
+		     isxdigit(cursor[1]) && isxdigit(cursor[2])))
 			rc = md_buf_append(target, (const char *)cursor, 1u);
 		else
 			rc = md_buf_printf(target, "%%%02X", (unsigned int)byte);
@@ -1151,22 +1188,25 @@ static int append_image_link_target(struct md_buf *target, const char *text,
 	return rc;
 }
 
-static int image_link_target(struct md_buf *target, const char *url)
+static int terminal_link_target(struct md_buf *target, const char *url)
 {
 	char directory[PATH_MAX];
+	size_t scheme_len = strspn(url,
+		"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-");
 	int rc;
 
-	if (strstr(url, "://"))
-		return append_image_link_target(target, url, 1);
+	if (((url[0] >= 'a' && url[0] <= 'z') ||
+	     (url[0] >= 'A' && url[0] <= 'Z')) && url[scheme_len] == ':')
+		return append_link_target(target, url, 1);
 	rc = md_buf_puts(target, "file://");
 	if (rc == MD_OK && url[0] != '/') {
 		if (!getcwd(directory, sizeof(directory)))
 			return -errno;
-		rc = append_image_link_target(target, directory, 0);
+		rc = append_link_target(target, directory, 0);
 		if (rc == MD_OK)
 			rc = md_buf_puts(target, "/");
 	}
-	return rc == MD_OK ? append_image_link_target(target, url, 0) : rc;
+	return rc == MD_OK ? append_link_target(target, url, 2) : rc;
 }
 
 static int render_image_caption(struct morph_md_kitty *renderer,
@@ -1182,7 +1222,7 @@ static int render_image_caption(struct morph_md_kitty *renderer,
 		return MD_OK;
 	md_buf_init(&alt);
 	md_buf_init(&target);
-	rc = image_link_target(&target, url ? url : "");
+	rc = terminal_link_target(&target, url ? url : "");
 	if (url && strncmp(url, "file://", 7u) == 0)
 		url += 7u;
 	if (rc == MD_OK)
@@ -1190,10 +1230,10 @@ static int render_image_caption(struct morph_md_kitty *renderer,
 	if (rc == MD_OK)
 		rc = renderer_putc(renderer, '(');
 	if (rc == MD_OK)
-		rc = renderer_control_printf(renderer, "\033]8;;%s\033\\", target.data);
+		rc = renderer_link_begin(renderer, target.data);
 	if (rc == MD_OK) {
 		rc = renderer_puts(renderer, url ? url : "");
-		close_rc = renderer_control_puts(renderer, "\033]8;;\033\\");
+		close_rc = renderer_link_end(renderer);
 		if (rc == MD_OK)
 			rc = close_rc;
 	}
@@ -1394,6 +1434,7 @@ static void table_cell_cleanup(struct table_cell_text *cell)
 	for (i = 0u; i < cell->items.len; i++) {
 		item = md_array_get(&cell->items, i);
 		free(item->text);
+		free(item->link);
 	}
 	for (i = 0u; i < cell->lines.len; i++) {
 		line = md_array_get(&cell->lines, i);
@@ -1505,6 +1546,29 @@ static int append_table_link_destination(struct table_cell_text *cell,
 	return rc;
 }
 
+/* Link metadata stays outside visible text so wrapping measures only glyphs. */
+static int set_item_links(struct table_cell_text *cell, size_t first,
+			  const char *url)
+{
+	struct md_buf target;
+	size_t i;
+	int rc;
+
+	if (!url || !url[0])
+		return MD_OK;
+	md_buf_init(&target);
+	rc = terminal_link_target(&target, url);
+	for (i = first; rc == MD_OK && i < cell->items.len; i++) {
+		struct table_inline_item *item = md_array_get(&cell->items, i);
+		free(item->link);
+		item->link = strdup(target.data);
+		if (!item->link)
+			rc = MD_ERR_NOMEM;
+	}
+	md_buf_cleanup(&target);
+	return rc;
+}
+
 static int append_table_math(struct morph_md_kitty *renderer,
 			     struct table_cell_text *cell, cmark_node *node)
 {
@@ -1596,6 +1660,7 @@ static int collect_cell_items(struct morph_md_kitty *renderer,
 	cmark_node *child;
 	const char *literal;
 	cmark_node_type type = cmark_node_get_type(node);
+	size_t first = cell->items.len;
 	int rc;
 
 	if (type == MORPH_MD_NODE_MATH_INLINE ||
@@ -1617,9 +1682,10 @@ static int collect_cell_items(struct morph_md_kitty *renderer,
 		if (rc != MD_OK)
 			return rc;
 	}
-	if (type == CMARK_NODE_LINK)
-		return append_table_link_destination(
-			cell, cmark_node_get_url(node));
+	if (type == CMARK_NODE_LINK) {
+		rc = append_table_link_destination(cell, cmark_node_get_url(node));
+		return rc == MD_OK ? set_item_links(cell, first, cmark_node_get_url(node)) : rc;
+	}
 	return MD_OK;
 }
 
@@ -1697,7 +1763,8 @@ static int collect_table(struct morph_md_kitty *renderer, cmark_node *node,
 
 static int table_line_append_text(struct table_cell_line *line,
 				  const char *text, size_t len,
-				  unsigned int width, unsigned int attributes)
+				  unsigned int width, unsigned int attributes,
+				  const char *link)
 {
 	struct table_line_piece *piece;
 	int rc;
@@ -1705,13 +1772,14 @@ static int table_line_append_text(struct table_cell_line *line,
 	piece = line->pieces.len ?
 		md_array_get(&line->pieces, line->pieces.len - 1u) : NULL;
 	if (!piece || piece->kind != TABLE_ITEM_TEXT ||
-	    piece->attributes != attributes) {
+	    piece->attributes != attributes || piece->link != link) {
 		piece = md_array_push(&line->pieces);
 		if (!piece)
 			return MD_ERR_NOMEM;
 		memset(piece, 0, sizeof(*piece));
 		piece->kind = TABLE_ITEM_TEXT;
 		piece->attributes = attributes;
+		piece->link = link;
 		md_buf_init(&piece->text);
 	}
 	rc = md_buf_append(&piece->text, text, len);
@@ -1730,6 +1798,7 @@ static int table_line_append_visual(struct table_cell_line *line,
 	memset(piece, 0, sizeof(*piece));
 	piece->kind = item->kind;
 	piece->attributes = item->attributes;
+	piece->link = item->link;
 	piece->item = item;
 	md_buf_init(&piece->text);
 	line->width += item->width;
@@ -1745,6 +1814,7 @@ struct table_wrap_state {
 	unsigned int pending_width;
 	unsigned int width;
 	unsigned int attributes;
+	const char *link;
 };
 
 static int table_wrap_new_line(struct table_wrap_state *state)
@@ -1780,7 +1850,7 @@ static int table_wrap_consume_pending(struct table_wrap_state *state)
 		rc = table_line_append_text(
 			state->line, state->pending_space.data,
 			state->pending_space.len, state->pending_width,
-			state->attributes);
+			state->attributes, state->link);
 	}
 	table_wrap_clear_pending(state);
 	return rc;
@@ -1801,7 +1871,7 @@ static int table_wrap_place_text(struct table_wrap_state *state,
 	rc = table_wrap_consume_pending(state);
 	return rc == MD_OK ?
 		table_line_append_text(state->line, text, len, width,
-				       state->attributes) : rc;
+				       state->attributes, state->link) : rc;
 }
 
 static int table_wrap_place_emergency(struct table_wrap_state *state,
@@ -1928,6 +1998,7 @@ static int table_cell_wrap(struct table_cell_text *cell, unsigned int width)
 	for (i = 0u; rc == MD_OK && i < cell->items.len; i++) {
 		item = md_array_get(&cell->items, i);
 		state.attributes = item->attributes;
+		state.link = item->link;
 		if (item->kind == TABLE_ITEM_TEXT)
 			rc = table_wrap_text_item(&state, item);
 		else if (item->kind == TABLE_ITEM_BREAK)
@@ -2152,13 +2223,18 @@ static int render_table_cell_line(struct morph_md_kitty *renderer,
 	unsigned int visual_top;
 	size_t i;
 	int rc = MD_OK;
+	int linked;
 
 	if (!line)
 		return MD_OK;
 	content_row = (unsigned int)line->height / 2u;
 	for (i = 0u; rc == MD_OK && i < line->pieces.len; i++) {
 		piece = md_array_get(&line->pieces, i);
-		rc = render_inline_attributes(renderer, piece->attributes, 1);
+		linked = piece->link && line_row == content_row;
+		rc = linked ? renderer_control_printf(
+			renderer, "\033]8;;%s\033\\", piece->link) : MD_OK;
+		if (rc == MD_OK)
+			rc = render_inline_attributes(renderer, piece->attributes, 1);
 		if (rc != MD_OK)
 			return rc;
 
@@ -2184,6 +2260,9 @@ static int render_table_cell_line(struct morph_md_kitty *renderer,
 			rc = render_table_piece_padding(renderer, piece);
 		}
 
+		if (linked && renderer_control_puts(renderer, "\033]8;;\033\\") != MD_OK &&
+		    rc == MD_OK)
+			rc = -EIO;
 		if (render_inline_attributes(renderer, piece->attributes, 0) != MD_OK &&
 		    rc == MD_OK)
 			rc = -EIO;
@@ -2283,6 +2362,7 @@ static int inline_flow_collect(struct inline_flow *flow, cmark_node *node,
 	struct table_inline_item *item;
 	cmark_node *child;
 	size_t first = flow->run.items.len;
+	size_t link_first = first;
 	size_t i;
 	int rc = MD_OK;
 
@@ -2333,6 +2413,8 @@ static int inline_flow_collect(struct inline_flow *flow, cmark_node *node,
 		first = flow->run.items.len;
 		if (rc == MD_OK && type == CMARK_NODE_LINK)
 			rc = append_table_link_destination(&flow->run, cmark_node_get_url(node));
+		if (rc == MD_OK && type == CMARK_NODE_LINK)
+			rc = set_item_links(&flow->run, link_first, cmark_node_get_url(node));
 
 		for (i = first; i < flow->run.items.len; i++) {
 			item = md_array_get(&flow->run.items, i);
@@ -2705,6 +2787,26 @@ static int render_code_block(struct morph_md_kitty *renderer, cmark_node *node,
 	return rc;
 }
 
+static int render_link_node(struct morph_md_kitty *renderer, cmark_node *node)
+{
+	struct md_buf target;
+	const char *url = cmark_node_get_url(node);
+	int rc;
+	int close_rc;
+
+	md_buf_init(&target);
+	rc = terminal_link_target(&target, url ? url : "");
+	if (rc == MD_OK)
+		rc = renderer_link_begin(renderer, target.data);
+	if (rc == MD_OK)
+		rc = render_children(renderer, node);
+	if (rc == MD_OK)
+		rc = renderer_printf(renderer, " (%s)", url ? url : "");
+	close_rc = renderer_link_end(renderer);
+	md_buf_cleanup(&target);
+	return rc == MD_OK ? close_rc : rc;
+}
+
 static int render_node(struct morph_md_kitty *renderer, cmark_node *node)
 {
 	const char *literal;
@@ -2754,10 +2856,7 @@ static int render_node(struct morph_md_kitty *renderer, cmark_node *node)
 		    renderer->options.media)
 			return collect_media(renderer, "video",
 					     cmark_node_get_url(node));
-		rc = render_children(renderer, node);
-		return rc == MD_OK ?
-			renderer_printf(renderer, " (%s)", cmark_node_get_url(node)) :
-			rc;
+		return render_link_node(renderer, node);
 	}
 	if (type == CMARK_NODE_CODE && literal) {
 		return render_inline_code(renderer, literal);

@@ -114,3 +114,33 @@ Incremental renders use synchronized output internally. Explicit
 `morph_md_kitty_begin_frame` and `morph_md_kitty_end_frame` calls may still wrap
 multiple SDK operations into one frame. Additional UI text can be composed
 with `morph_md_kitty_write_text`.
+
+### Terminal hyperlinks
+
+Markdown links (including GFM autolinks) in paragraphs, lists and tables use
+standard OSC 8 hyperlinks, independently of the Kitty graphics protocol.
+Both the label and the displayed destination are clickable. Each wrapped text
+piece closes its hyperlink before padding, table borders or the next line.
+Relative file targets resolve against the process working directory; absolute
+paths become `file:///...` targets. Spaces, non-ASCII bytes and control bytes
+are percent-encoded. URI schemes such as `https:`, `file:` and `mailto:` are
+preserved. Plain text that is not parsed as a Markdown link is unchanged.
+
+OSC 8 is supported by modern Kitty, iTerm2, WezTerm, Ghostty, Windows Terminal,
+VTE terminals (such as GNOME Terminal), VS Code's integrated terminal and Warp.
+The terminal chooses the click gesture and opening application: for example,
+iTerm2 uses Command-click; WezTerm permits configurable mouse bindings. File
+links may follow editor/semantic-history rules rather than the OS association.
+The renderer does not launch an application while printing a document.
+
+Older terminals without OSC 8 support still show `label (destination)`;
+clickability then depends on their own URL/path detection. A terminal that does
+not implement hyperlinks cannot gain mouse support from escape sequences alone.
+Inside tmux, hyperlink forwarding may require
+`set -sa terminal-features ",*:hyperlinks"` and a recent tmux version.
+
+Protocol and terminal references:
+- https://iterm2.com/feature-reporting/Hyperlinks_in_Terminal_Emulators.html
+- https://wezterm.org/recipes/hyperlinks.html
+- https://code.visualstudio.com/updates/v1_89#_expanded-ansi-hyperlink-support
+- https://docs.warp.dev/terminal/more-features/files-and-links
