@@ -82,6 +82,11 @@ struct morph_md_kitty_options {
 	 * Uses user_data and returns zero on success.
 	 */
 	int (*preview)(const char *bytes, size_t len, void *user_data);
+	/* Optional absolute filesystem directory for relative OSC 8 file links.
+	 * NULL/empty uses the process directory. Copied by create; no chdir occurs.
+	 * Explicit URI schemes and absolute targets are unchanged. */
+	const char *link_base_directory;
+
 };
 
 struct morph_md_kitty;

@@ -1433,7 +1433,7 @@ static void test_image_caption_links_encode_paths_and_preserve_urls(void)
 		relative_target,
 		"\033]8;;https://example.test/a%20b.png?size=2&v=3#preview\033\\"
 	};
-	size_t i;
+	size_t i, mode;
 
 	assert(fd >= 0);
 	close(fd);
@@ -1449,27 +1449,75 @@ static void test_image_caption_links_encode_paths_and_preserve_urls(void)
 	options.release_image = release_test_image;
 	options.image_user_data = &loader;
 	options.image_caption = 1;
-	for (i = 0u; i < sizeof(markdown) / sizeof(markdown[0]); i++) {
-		struct morph_md_kitty *renderer = morph_md_kitty_create(&options);
+	for (mode = 0u; mode < 2u; mode++) {
+		options.link_base_directory = mode ? "/workspace/caption space" : "";
+		if (mode)
+			snprintf(relative_target, sizeof(relative_target),
+				 "\033]8;;file:///workspace/caption%%20space/photo%%20%%23100%%25.png\033\\");
+		for (i = 0u; i < sizeof(markdown) / sizeof(markdown[0]); i++) {
+			struct morph_md_kitty *renderer = morph_md_kitty_create(&options);
 
-		assert(renderer != NULL);
-		capture_reset(&output);
-		assert(morph_md_kitty_append(renderer, markdown[i],
-					   strlen(markdown[i]), 1) == 0);
-		assert(morph_md_kitty_render(renderer) == 0);
-		assert(output.len < sizeof(output.bytes));
-		output.bytes[output.len] = '\0';
-		assert(strstr(output.bytes, targets[i]) != NULL);
-		assert(substring_count(output.bytes, "\033]8;;\033\\ · photo)") == 1);
-		assert(strstr(output.bytes, path) == NULL);
-		morph_md_kitty_destroy(renderer);
+			assert(renderer != NULL);
+			capture_reset(&output);
+			assert(morph_md_kitty_append(renderer, markdown[i],
+						   strlen(markdown[i]), 1) == 0);
+			assert(morph_md_kitty_render(renderer) == 0);
+			assert(output.len < sizeof(output.bytes));
+			output.bytes[output.len] = '\0';
+			assert(strstr(output.bytes, targets[i]) != NULL);
+			assert(substring_count(output.bytes, "\033]8;;\033\\ · photo)") == 1);
+			assert(strstr(output.bytes, path) == NULL);
+			morph_md_kitty_destroy(renderer);
+		}
 	}
-	assert(loader.releases == 3);
+	assert(loader.releases == 6);
 	assert(unlink(path) == 0);
 }
 
+static void test_link_base_directory_is_copied_and_shared_by_render_paths(void)
+{
+	struct morph_md_kitty_options options = {0};
+	struct capture output;
+	struct morph_md_kitty *renderer;
+	char base[] = "/workspace/a b/";
+	char before[2048], after[2048];
+	const char *markdown =
+		"[paragraph](notes%20one.md:80)\n\n"
+		"[flow](src/demo.c:3) $x$\n\n"
+		"| file |\n|---|\n| [table](../other.md) |\n\n"
+		"[absolute](/tmp/absolute.md) [web](https://example.com/a?q=1)\n";
+
+	assert(getcwd(before, sizeof(before)) != NULL);
+	capture_reset(&output);
+	options.features = MORPH_MD_FEATURE_GFM | MORPH_MD_FEATURE_MATH;
+	options.font_path = MORPH_TEST_MATH_FONT_PATH;
+	options.write = capture_write;
+	options.user_data = &output;
+	options.terminal_fd = -1;
+	options.terminal_columns = 100u;
+	options.link_base_directory = base;
+	renderer = morph_md_kitty_create(&options);
+	assert(renderer != NULL);
+	base[1] = 'X';
+	assert(morph_md_kitty_append(renderer, markdown, strlen(markdown), 1) == 0);
+	assert(morph_md_kitty_render(renderer) == 0);
+	assert(output.len < sizeof(output.bytes));
+	output.bytes[output.len] = '\0';
+	assert(strstr(output.bytes, "\033]8;;file:///workspace/a%20b/notes%20one.md:80\033\\") != NULL);
+	assert(strstr(output.bytes, "\033]8;;file:///workspace/a%20b/src/demo.c:3\033\\") != NULL);
+	assert(strstr(output.bytes, "\033]8;;file:///workspace/a%20b/../other.md\033\\") != NULL);
+	assert(strstr(output.bytes, "\033]8;;file:///tmp/absolute.md\033\\") != NULL);
+	assert(strstr(output.bytes, "\033]8;;https://example.com/a?q=1\033\\") != NULL);
+	assert(strstr(output.bytes, "a%20b//") == NULL);
+	assert(getcwd(after, sizeof(after)) != NULL);
+	assert(strcmp(before, after) == 0);
+	morph_md_kitty_destroy(renderer);
+}
+
+
 int main(void)
 {
+	test_link_base_directory_is_copied_and_shared_by_render_paths();
 	test_mutable_preview_updates_and_commits_once();
 	test_preview_renders_open_code_and_tables_without_media_loading();
 	test_stream_render_and_final();

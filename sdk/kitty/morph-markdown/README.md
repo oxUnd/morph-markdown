@@ -126,6 +126,13 @@ paths become `file:///...` targets. Spaces, non-ASCII bytes and control bytes
 are percent-encoded. URI schemes such as `https:`, `file:` and `mailto:` are
 preserved. Plain text that is not parsed as a Markdown link is unchanged.
 
+Hosts with their own workspaces can pass an absolute filesystem directory in
+`options.link_base_directory`. Relative link destinations then resolve against
+that directory rather than the process directory. The renderer copies the
+parameter at creation and never calls `chdir`. Paragraphs, inline flow, tables
+and image captions share this rule. NULL or an empty string preserves the
+process-directory default; explicit URI schemes and absolute paths are unchanged.
+
 OSC 8 is supported by modern Kitty, iTerm2, WezTerm, Ghostty, Windows Terminal,
 VTE terminals (such as GNOME Terminal), VS Code's integrated terminal and Warp.
 The terminal chooses the click gesture and opening application: for example,
